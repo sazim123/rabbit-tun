@@ -8,6 +8,1074 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: "Create settings.gradle.kts"
+        run: |
+          mkdir -p "$(dirname 'settings.gradle.kts')"
+          cat > 'settings.gradle.kts' <<'__END_OF_FILE__'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "AutoTuneStudio"
+          include(":app")
+          __END_OF_FILE__
+      - name: "Create build.gradle.kts"
+        run: |
+          mkdir -p "$(dirname 'build.gradle.kts')"
+          cat > 'build.gradle.kts' <<'__END_OF_FILE__'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          __END_OF_FILE__
+      - name: "Create gradle.properties"
+        run: |
+          mkdir -p "$(dirname 'gradle.properties')"
+          cat > 'gradle.properties' <<'__END_OF_FILE__'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.nonTransitiveRClass=true
+          kotlin.code.style=official
+          __END_OF_FILE__
+      - name: "Create app/build.gradle.kts"
+        run: |
+          mkdir -p "$(dirname 'app/build.gradle.kts')"
+          cat > 'app/build.gradle.kts' <<'__END_OF_FILE__'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.autotune.studio"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.autotune.studio"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          __END_OF_FILE__
+      - name: "Create app/src/main/AndroidManifest.xml"
+        run: |
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'__END_OF_FILE__'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-feature android:name="android.hardware.microphone" android:required="true" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="AutoTune Studio"
+                  android:largeHeap="true"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          __END_OF_FILE__
+      - name: "Create app/src/main/java/com/autotune/studio/Dsp.kt"
+        run: |
+          mkdir -p "$(dirname 'app/src/main/java/com/autotune/studio/Dsp.kt')"
+          cat > 'app/src/main/java/com/autotune/studio/Dsp.kt' <<'__END_OF_FILE__'
+          package com.autotune.studio
+
+          import kotlin.math.*
+
+          const val SR = 44100
+
+          class Track(val midi: FloatArray, val voiced: BooleanArray)
+
+          /** গলার পিচ (সুর) বের করার অংশ - YIN অ্যালগরিদম */
+          object Pitch {
+              const val DEC = 4
+              const val W = 512
+              const val H = 128
+              private const val ASR = SR / DEC
+
+              fun frameAt(pos: Int, n: Int): Int {
+                  val i = ((pos / DEC - W / 2).toFloat() / H).roundToInt()
+                  return i.coerceIn(0, n - 1)
+              }
+
+              fun analyze(x: FloatArray): Track {
+                  val dl = x.size / DEC
+                  val dec = FloatArray(dl) { j ->
+                      var s = 0f
+                      for (k in 0 until DEC) s += x[j * DEC + k]
+                      s / DEC
+                  }
+                  val tauMax = ASR / 70
+                  val tauMin = ASR / 900
+                  val nF = max(1, (dl - W - tauMax) / H + 1)
+                  val midi = FloatArray(nF)
+                  val voiced = BooleanArray(nF)
+                  val d = FloatArray(tauMax + 1)
+                  val cm = FloatArray(tauMax + 1)
+                  for (f in 0 until nF) {
+                      val s = f * H
+                      if (s + W + tauMax > dl) continue
+                      var e = 0f
+                      for (j in 0 until W) e += dec[s + j] * dec[s + j]
+                      if (sqrt(e / W) < 0.01f) continue
+                      d[0] = 0f
+                      for (tau in 1..tauMax) {
+                          var sum = 0f
+                          for (j in 0 until W) {
+                              val diff = dec[s + j] - dec[s + j + tau]
+                              sum += diff * diff
+                          }
+                          d[tau] = sum
+                      }
+                      var run = 0f
+                      cm[0] = 1f
+                      for (tau in 1..tauMax) {
+                          run += d[tau]
+                          cm[tau] = if (run > 0f) d[tau] * tau / run else 1f
+                      }
+                      var best = -1
+                      var tau = tauMin
+                      while (tau <= tauMax) {
+                          if (cm[tau] < 0.15f) {
+                              while (tau + 1 <= tauMax && cm[tau + 1] < cm[tau]) tau++
+                              best = tau
+                              break
+                          }
+                          tau++
+                      }
+                      if (best < 0) {
+                          var mn = 1f
+                          var mt = -1
+                          for (t in tauMin..tauMax) if (cm[t] < mn) { mn = cm[t]; mt = t }
+                          if (mn < 0.3f) best = mt
+                      }
+                      if (best < 0) continue
+                      var tf = best.toFloat()
+                      if (best > 1 && best < tauMax) {
+                          val a = cm[best - 1]
+                          val b = cm[best]
+                          val c = cm[best + 1]
+                          val den = a - 2 * b + c
+                          if (abs(den) > 1e-9f) tf = best + 0.5f * (a - c) / den
+                      }
+                      val f0 = ASR / tf
+                      midi[f] = 69f + 12f * log2(f0 / 440f)
+                      voiced[f] = true
+                  }
+                  // মিডিয়ান ফিল্টার - হঠাৎ ভুল পিচ বাদ দিতে
+                  val out = midi.copyOf()
+                  for (f in 0 until nF) {
+                      if (!voiced[f]) continue
+                      val vals = ArrayList<Float>()
+                      for (k in -2..2) {
+                          val g = f + k
+                          if (g in 0 until nF && voiced[g]) vals.add(midi[g])
+                      }
+                      vals.sort()
+                      out[f] = vals[vals.size / 2]
+                  }
+                  return Track(out, voiced)
+              }
+          }
+
+          object Scales {
+              private val MAJ = intArrayOf(0, 2, 4, 5, 7, 9, 11)
+              private val MIN = intArrayOf(0, 2, 3, 5, 7, 8, 10)
+              val NAMES = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+
+              /** scale: 0 মেজর, 1 মাইনর, 2 ক্রোমাটিক */
+              fun mask(scale: Int, root: Int): BooleanArray {
+                  val m = BooleanArray(12)
+                  if (scale == 2) { m.fill(true); return m }
+                  for (d in (if (scale == 0) MAJ else MIN)) m[(root + d) % 12] = true
+                  return m
+              }
+
+              fun detect(t: Track, scales: List<Int>, fixedRoot: Int): Pair<Int, Int> {
+                  val h = FloatArray(12)
+                  for (f in t.midi.indices) {
+                      if (t.voiced[f]) h[((t.midi[f].roundToInt() % 12) + 12) % 12] += 1f
+                  }
+                  var best = -1f
+                  var bs = 0
+                  var br = 0
+                  val roots = if (fixedRoot >= 0) listOf(fixedRoot) else (0 until 12).toList()
+                  for (sc in scales) for (r in roots) {
+                      val mk = mask(sc, r)
+                      var s = 0f
+                      for (pc in 0 until 12) if (mk[pc]) s += h[pc]
+                      s += 0.2f * h[r]
+                      if (s > best) { best = s; bs = sc; br = r }
+                  }
+                  return Pair(br, bs)
+              }
+          }
+
+          class ShiftSet(val main: FloatArray, val h1: FloatArray, val h2: FloatArray)
+
+          object Tune {
+              private fun pc(n: Int) = ((n % 12) + 12) % 12
+
+              fun nearest(m: Float, ok: BooleanArray): Int {
+                  val r = m.roundToInt()
+                  for (o in 0..6) {
+                      val a = r - o
+                      val b = r + o
+                      val aOk = ok[pc(a)]
+                      val bOk = ok[pc(b)]
+                      if (aOk && bOk) return if (abs(m - a) <= abs(m - b)) a else b
+                      if (aOk) return a
+                      if (bOk) return b
+                  }
+                  return r
+              }
+
+              fun compute(t: Track, ok: BooleanArray, strength: Float, retuneMs: Float): ShiftSet {
+                  val n = t.midi.size
+                  val a = FloatArray(n)
+                  val b = FloatArray(n)
+                  val c = FloatArray(n)
+                  val hopMs = Pitch.H * Pitch.DEC * 1000f / SR
+                  val alpha = if (retuneMs <= 1f) 1f else 1f - exp(-hopMs / retuneMs)
+                  var s0 = 0f
+                  var s1 = 0f
+                  var s2 = 0f
+                  var prev = Int.MIN_VALUE
+                  var was = false
+                  for (f in 0 until n) {
+                      if (!t.voiced[f]) { was = false; prev = Int.MIN_VALUE; continue }
+                      val m = t.midi[f]
+                      var tg = nearest(m, ok)
+                      if (prev != Int.MIN_VALUE && tg != prev && abs(m - prev) < 0.62f && ok[pc(prev)]) tg = prev
+                      val third = if (ok[pc(tg + 4)]) 4 else if (ok[pc(tg + 3)]) 3 else 4
+                      val fifth = if (ok[pc(tg + 7)]) 7 else if (ok[pc(tg + 6)]) 6 else if (ok[pc(tg + 8)]) 8 else 7
+                      val w0 = strength * (tg - m)
+                      val w1 = (tg + third) - m
+                      val w2 = (tg + fifth) - m
+                      if (!was) {
+                          s0 = w0; s1 = w1; s2 = w2
+                      } else {
+                          s0 += alpha * (w0 - s0)
+                          s1 += alpha * (w1 - s1)
+                          s2 += alpha * (w2 - s2)
+                      }
+                      a[f] = s0; b[f] = s1; c[f] = s2
+                      prev = tg
+                      was = true
+                  }
+                  return ShiftSet(a, b, c)
+              }
+          }
+
+          class Marks(val pos: IntArray, val period: IntArray, val voiced: BooleanArray) {
+              companion object {
+                  fun build(x: FloatArray, t: Track): Marks {
+                      val ps = ArrayList<Int>()
+                      val pr = ArrayList<Int>()
+                      val pv = ArrayList<Boolean>()
+                      val n = x.size
+                      var pos = 0
+                      while (pos < n) {
+                          val f = Pitch.frameAt(pos, t.midi.size)
+                          if (t.voiced[f]) {
+                              val f0 = 440.0 * 2.0.pow((t.midi[f] - 69.0) / 12.0)
+                              val per = (SR / f0).roundToInt().coerceIn(40, 700)
+                              ps.add(pos); pr.add(per); pv.add(true)
+                              val pred = pos + per
+                              val lo = max(pos + 1, pred - per / 5)
+                              val hi = min(n - 1, pred + per / 5)
+                              var bi = pred.coerceAtMost(n - 1)
+                              var bv = -1e9f
+                              for (i in lo..hi) if (x[i] > bv) { bv = x[i]; bi = i }
+                              pos = max(bi, pos + 1)
+                          } else {
+                              ps.add(pos); pr.add(256); pv.add(false)
+                              pos += 256
+                          }
+                      }
+                      return Marks(ps.toIntArray(), pr.toIntArray(), pv.toBooleanArray())
+                  }
+              }
+          }
+
+          /** PSOLA - গলার টোন (ফরম্যান্ট) ঠিক রেখে সুর বদলানো */
+          object Psola {
+              private val win = HashMap<Int, FloatArray>()
+              private fun hann(len: Int): FloatArray = win.getOrPut(len) {
+                  FloatArray(len) { k -> (0.5 - 0.5 * cos(2.0 * PI * k / len)).toFloat() }
+              }
+
+              fun run(x: FloatArray, m: Marks, t: Track, shift: FloatArray, voicedOnly: Boolean = false): FloatArray {
+                  val n = x.size
+                  val out = FloatArray(n)
+                  val norm = FloatArray(n)
+                  var mi = 0
+                  var ts = 0.0
+                  while (ts < n) {
+                      val tsi = ts.toInt()
+                      while (mi + 1 < m.pos.size && abs(m.pos[mi + 1] - tsi) <= abs(m.pos[mi] - tsi)) mi++
+                      val len0 = m.period[mi]
+                      val center = m.pos[mi]
+                      var hop = len0.toDouble()
+                      if (m.voiced[mi]) {
+                          val f = Pitch.frameAt(center, t.midi.size)
+                          val sh = shift[f].coerceIn(-12f, 12f)
+                          hop = len0 / 2.0.pow(sh / 12.0)
+                      }
+                      if (!(voicedOnly && !m.voiced[mi])) {
+                          val len = 2 * len0
+                          val w = hann(len)
+                          for (k in 0 until len) {
+                              val si = center - len0 + k
+                              val oi = tsi - len0 + k
+                              if (si < 0 || si >= n || oi < 0 || oi >= n) continue
+                              out[oi] += x[si] * w[k]
+                              norm[oi] += w[k]
+                          }
+                      }
+                      ts += max(hop, 20.0)
+                  }
+                  for (i in 0 until n) if (norm[i] > 1e-3f) out[i] /= norm[i]
+                  return out
+              }
+          }
+
+          class Biquad(
+              private val b0: Double, private val b1: Double, private val b2: Double,
+              private val a1: Double, private val a2: Double
+          ) {
+              private var z1 = 0.0
+              private var z2 = 0.0
+              fun p(x: Float): Float {
+                  val xd = x.toDouble()
+                  val y = b0 * xd + z1
+                  z1 = b1 * xd - a1 * y + z2
+                  z2 = b2 * xd - a2 * y
+                  return y.toFloat()
+              }
+
+              companion object {
+                  fun highpass(f: Double, q: Double = 0.707): Biquad {
+                      val w = 2 * PI * f / SR
+                      val c = cos(w)
+                      val al = sin(w) / (2 * q)
+                      val a0 = 1 + al
+                      return Biquad((1 + c) / 2 / a0, -(1 + c) / a0, (1 + c) / 2 / a0, -2 * c / a0, (1 - al) / a0)
+                  }
+
+                  fun peak(f: Double, gainDb: Double, q: Double): Biquad {
+                      val a = 10.0.pow(gainDb / 40)
+                      val w = 2 * PI * f / SR
+                      val c = cos(w)
+                      val al = sin(w) / (2 * q)
+                      val a0 = 1 + al / a
+                      return Biquad((1 + al * a) / a0, -2 * c / a0, (1 - al * a) / a0, -2 * c / a0, (1 - al / a) / a0)
+                  }
+              }
+          }
+
+          object Fx {
+              fun normalize(x: FloatArray, peak: Float) {
+                  var mx = 1e-6f
+                  for (v in x) if (abs(v) > mx) mx = abs(v)
+                  val g = peak / mx
+                  for (i in x.indices) x[i] *= g
+              }
+
+              fun eq(x: FloatArray, f: Biquad) {
+                  for (i in x.indices) x[i] = f.p(x[i])
+              }
+
+              fun compress(x: FloatArray, thr: Float, ratio: Float) {
+                  var env = 0f
+                  val att = exp(-1.0 / (0.005 * SR)).toFloat()
+                  val rel = exp(-1.0 / (0.12 * SR)).toFloat()
+                  for (i in x.indices) {
+                      val a = abs(x[i])
+                      env = if (a > env) att * env + (1 - att) * a else rel * env + (1 - rel) * a
+                      val g = if (env > thr) (thr + (env - thr) / ratio) / env else 1f
+                      x[i] *= g
+                  }
+              }
+
+              private class Comb(val size: Int, val fb: Float, val damp: Float) {
+                  val buf = FloatArray(size)
+                  var idx = 0
+                  var store = 0f
+                  fun p(x: Float): Float {
+                      val o = buf[idx]
+                      store = o * (1 - damp) + store * damp
+                      buf[idx] = x + store * fb
+                      idx++
+                      if (idx >= size) idx = 0
+                      return o
+                  }
+              }
+
+              private class Allpass(val size: Int) {
+                  val buf = FloatArray(size)
+                  var idx = 0
+                  fun p(x: Float): Float {
+                      val b = buf[idx]
+                      val o = -x + b
+                      buf[idx] = x + b * 0.5f
+                      idx++
+                      if (idx >= size) idx = 0
+                      return o
+                  }
+              }
+
+              fun reverb(x: FloatArray, amount: Float) {
+                  if (amount < 0.01f) return
+                  val cs = intArrayOf(1557, 1617, 1491, 1422, 1277, 1356, 1188, 1116)
+                  val combs = cs.map { Comb(it, 0.84f, 0.2f) }
+                  val aps = intArrayOf(556, 441, 341, 225).map { Allpass(it) }
+                  for (i in x.indices) {
+                      val inp = x[i] * 0.015f
+                      var s = 0f
+                      for (c in combs) s += c.p(inp)
+                      for (a in aps) s = a.p(s)
+                      x[i] += s * amount * 12f
+                  }
+              }
+          }
+          __END_OF_FILE__
+      - name: "Create app/src/main/java/com/autotune/studio/Engine.kt"
+        run: |
+          mkdir -p "$(dirname 'app/src/main/java/com/autotune/studio/Engine.kt')"
+          cat > 'app/src/main/java/com/autotune/studio/Engine.kt' <<'__END_OF_FILE__'
+          package com.autotune.studio
+
+          import kotlin.math.abs
+          import kotlin.math.tanh
+
+          class Cfg(
+              val key: Int,          // 0 = অটো, 1..12 = C..B
+              val scale: Int,        // 0 অটো, 1 মেজর, 2 মাইনর, 3 ক্রোমাটিক
+              val strength: Float,
+              val retuneMs: Float,
+              val reverb: Float,
+              val harmony: Float,
+              val instr: Int,        // 0 নেই, 1 গিটার, 2 পিয়ানো, 3 দুটোই
+              val drums: Boolean,
+              val bpm: Int,
+              val backLevel: Float,
+              val bright: Float
+          )
+
+          object Engine {
+              fun enhance(inp: FloatArray, c: Cfg, log: (String) -> Unit): FloatArray {
+                  val n = inp.size + SR
+                  val x = FloatArray(n)
+                  System.arraycopy(inp, 0, x, 0, inp.size)
+                  val hp = Biquad.highpass(85.0)
+                  for (i in 0 until n) x[i] = hp.p(x[i])
+                  Fx.normalize(x, 0.8f)
+
+                  log("ধাপ ১/৬: আপনার গলার সুর বিশ্লেষণ হচ্ছে...")
+                  val t = Pitch.analyze(x)
+                  if (t.voiced.count { it } < 8) {
+                      throw IllegalStateException("গলার আওয়াজ ঠিকমতো ধরা যায়নি। মাইকের কাছে, শান্ত জায়গায় আবার রেকর্ড করুন।")
+                  }
+
+                  val scales = when (c.scale) { 0 -> listOf(0, 1); 2 -> listOf(1); else -> listOf(0) }
+                  val det = Scales.detect(t, scales, if (c.key == 0) -1 else c.key - 1)
+                  val sc = when (c.scale) { 0 -> det.second; 1 -> 0; 2 -> 1; else -> 2 }
+                  val root = det.first
+                  val ok = Scales.mask(sc, root)
+                  val modeName = when (sc) { 0 -> "মেজর"; 1 -> "মাইনর"; else -> "ক্রোমাটিক" }
+                  log("ধাপ ২/৬: সুর ঠিক করা হচ্ছে (স্কেল: ${Scales.NAMES[root]} $modeName)...")
+
+                  val sh = Tune.compute(t, ok, c.strength, c.retuneMs)
+                  val marks = Marks.build(x, t)
+                  val bus = Psola.run(x, marks, t, sh.main)
+
+                  if (c.harmony > 0.01f) {
+                      log("ধাপ ৩/৬: হারমনি যোগ হচ্ছে...")
+                      val h1 = Psola.run(x, marks, t, sh.h1, true)
+                      val h2 = Psola.run(x, marks, t, sh.h2, true)
+                      val g = c.harmony * 0.35f
+                      for (i in 0 until n) bus[i] += g * (h1[i] + h2[i])
+                  }
+
+                  log("ধাপ ৪/৬: ভয়েস ক্লিয়ার ও স্টুডিও-সাউন্ড করা হচ্ছে...")
+                  Fx.eq(bus, Biquad.peak(300.0, -2.0, 1.0))
+                  Fx.eq(bus, Biquad.peak(3200.0, 1.5 + c.bright * 4.0, 0.9))
+                  Fx.eq(bus, Biquad.peak(9000.0, c.bright * 4.0, 0.7))
+                  Fx.compress(bus, 0.25f, 3f)
+                  Fx.normalize(bus, 0.8f)
+
+                  log("ধাপ ৫/৬: রিভার্ব (স্টুডিও ইকো) যোগ হচ্ছে...")
+                  Fx.reverb(bus, c.reverb)
+
+                  val guitar = c.instr == 1 || c.instr == 3
+                  val piano = c.instr == 2 || c.instr == 3
+                  if (guitar || piano || c.drums) {
+                      log("ধাপ ৬/৬: ব্যাকিং মিউজিক তৈরি হচ্ছে...")
+                      val bk = Backing.render(n, root, sc == 1, c.bpm, guitar, piano, c.drums)
+                      val g = c.backLevel * 0.6f
+                      for (i in 0 until n) bus[i] += bk[i] * g
+                  }
+
+                  for (i in 0 until n) bus[i] = tanh(1.3f * bus[i])
+                  Fx.normalize(bus, 0.92f)
+                  return bus
+              }
+          }
+          __END_OF_FILE__
+      - name: "Create app/src/main/java/com/autotune/studio/Backing.kt"
+        run: |
+          mkdir -p "$(dirname 'app/src/main/java/com/autotune/studio/Backing.kt')"
+          cat > 'app/src/main/java/com/autotune/studio/Backing.kt' <<'__END_OF_FILE__'
+          package com.autotune.studio
+
+          import kotlin.math.*
+          import kotlin.random.Random
+
+          /** গান-অনুযায়ী ব্যাকিং মিউজিক (গিটার, পিয়ানো, বেস, ড্রাম) তৈরি করে */
+          object Backing {
+              fun render(n: Int, root: Int, minor: Boolean, bpm: Int, guitar: Boolean, piano: Boolean, drums: Boolean): FloatArray {
+                  val out = FloatArray(n)
+                  val rnd = Random(42)
+                  val beat = (60.0 / bpm * SR).toInt()
+                  val bar = beat * 4
+                  val roots = if (minor) intArrayOf(0, 8, 3, 10) else intArrayOf(0, 7, 9, 5)
+                  val thirds = if (minor) intArrayOf(3, 4, 4, 4) else intArrayOf(4, 4, 3, 4)
+                  var barIdx = 0
+                  var start = 0
+                  while (start < n) {
+                      val ci = barIdx % 4
+                      val b = 45 + (root + roots[ci]) % 12
+                      val third = thirds[ci]
+                      if (guitar || piano) {
+                          tone(out, start, b - 12, 0.30f, beat * 2, 3)
+                          tone(out, start + beat * 2, b - 12, 0.26f, beat * 2, 3)
+                      }
+                      if (piano) {
+                          for (note in intArrayOf(b + 12, b + 12 + third, b + 19)) {
+                              tone(out, start, note, 0.07f, beat * 2 + beat / 2, 5)
+                              tone(out, start + beat * 2, note, 0.06f, beat * 2, 5)
+                          }
+                      }
+                      if (guitar) {
+                          val notes = intArrayOf(b, b + 7, b + 12, b + 12 + third)
+                          val pat = intArrayOf(0, 1, 2, 3, 2, 1, 2, 3)
+                          for (k in 0 until 8) pluck(out, start + k * beat / 2, notes[pat[k]], 0.22f, beat * 2, rnd)
+                      }
+                      if (drums) {
+                          kick(out, start)
+                          kick(out, start + beat * 2)
+                          snare(out, start + beat, rnd)
+                          snare(out, start + beat * 3, rnd)
+                          for (k in 0 until 8) hat(out, start + k * beat / 2, rnd, if (k % 2 == 1) 0.09f else 0.05f)
+                      }
+                      start += bar
+                      barIdx++
+                  }
+                  return out
+              }
+
+              private fun tone(out: FloatArray, start: Int, midi: Int, amp: Float, dur: Int, partials: Int) {
+                  val f = 440.0 * 2.0.pow((midi - 69) / 12.0)
+                  val len = min(dur, out.size - start)
+                  for (i in 0 until len) {
+                      val t = i.toDouble() / SR
+                      var s = 0.0
+                      for (k in 1..partials) s += sin(2 * PI * f * k * t) * exp(-t * (1.5 + k * 1.1)) / k
+                      val a = min(1.0, i / 300.0)
+                      val r = min(1.0, (len - i) / 2500.0)
+                      out[start + i] += (s * a * r * amp).toFloat()
+                  }
+              }
+
+              private fun pluck(out: FloatArray, start: Int, midi: Int, amp: Float, dur: Int, rnd: Random) {
+                  val f = 440.0 * 2.0.pow((midi - 69) / 12.0)
+                  val n = (SR / f).roundToInt().coerceAtLeast(2)
+                  val buf = FloatArray(n) { rnd.nextFloat() * 2f - 1f }
+                  var idx = 0
+                  for (i in 0 until dur) {
+                      val o = start + i
+                      if (o >= out.size) break
+                      val cur = buf[idx]
+                      val nxt = buf[(idx + 1) % n]
+                      val fade = min(1f, (dur - i) / 3000f)
+                      out[o] += cur * amp * fade
+                      buf[idx] = 0.4992f * (cur + nxt)
+                      idx = (idx + 1) % n
+                  }
+              }
+
+              private fun kick(out: FloatArray, start: Int) {
+                  var ph = 0.0
+                  val len = (SR * 0.18).toInt()
+                  for (i in 0 until len) {
+                      val o = start + i
+                      if (o >= out.size) break
+                      val t = i.toDouble() / SR
+                      ph += 2 * PI * (45 + 90 * exp(-t * 30)) / SR
+                      out[o] += (sin(ph) * exp(-t * 18) * 0.5).toFloat()
+                  }
+              }
+
+              private fun snare(out: FloatArray, start: Int, rnd: Random) {
+                  val len = (SR * 0.15).toInt()
+                  for (i in 0 until len) {
+                      val o = start + i
+                      if (o >= out.size) break
+                      val t = i.toDouble() / SR
+                      val nz = (rnd.nextFloat() * 2f - 1f) * exp(-t * 22).toFloat() * 0.25f
+                      val tn = (sin(2 * PI * 190 * t) * exp(-t * 30) * 0.15).toFloat()
+                      out[o] += nz + tn
+                  }
+              }
+
+              private fun hat(out: FloatArray, start: Int, rnd: Random, amp: Float) {
+                  val len = (SR * 0.04).toInt()
+                  var prev = 0f
+                  for (i in 0 until len) {
+                      val o = start + i
+                      if (o >= out.size) break
+                      val t = i.toDouble() / SR
+                      val nz = rnd.nextFloat() * 2f - 1f
+                      out[o] += (nz - prev) * 0.5f * exp(-t * 90).toFloat() * amp
+                      prev = nz
+                  }
+              }
+          }
+          __END_OF_FILE__
+      - name: "Create app/src/main/java/com/autotune/studio/MainActivity.kt"
+        run: |
+          mkdir -p "$(dirname 'app/src/main/java/com/autotune/studio/MainActivity.kt')"
+          cat > 'app/src/main/java/com/autotune/studio/MainActivity.kt' <<'__END_OF_FILE__'
+          package com.autotune.studio
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.ContentValues
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.media.AudioAttributes
+          import android.media.AudioFormat
+          import android.media.AudioRecord
+          import android.media.AudioTrack
+          import android.media.MediaRecorder
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.MediaStore
+          import android.widget.ArrayAdapter
+          import android.widget.Button
+          import android.widget.CheckBox
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.SeekBar
+          import android.widget.Spinner
+          import android.widget.TextView
+          import android.widget.AdapterView
+          import android.view.View
+          import java.nio.ByteBuffer
+          import java.nio.ByteOrder
+          import kotlin.concurrent.thread
+          import kotlin.math.max
+
+          class MainActivity : Activity() {
+
+              private class Preset(
+                  val name: String, val strength: Int, val retune: Int, val reverb: Int,
+                  val harm: Int, val instr: Int, val drums: Boolean, val bright: Int
+              )
+
+              private val presets = listOf(
+                  Preset("ন্যাচারাল (হালকা সংশোধন)", 55, 90, 15, 0, 0, false, 25),
+                  Preset("পপ স্টুডিও", 85, 35, 25, 35, 1, false, 40),
+                  Preset("র‍্যাপ / হার্ড অটো-টিউন", 100, 0, 12, 0, 0, false, 40),
+                  Preset("ফুল স্টুডিও (গিটার + পিয়ানো + হারমনি)", 90, 20, 30, 60, 3, true, 50),
+                  Preset("ম্যানুয়াল (নিজে ঠিক করব)", -1, 0, 0, 0, 0, false, 0)
+              )
+
+              private lateinit var root: LinearLayout
+              private lateinit var status: TextView
+              private lateinit var btnRec: Button
+              private lateinit var btnProcess: Button
+              private lateinit var btnOrig: Button
+              private lateinit var btnNew: Button
+              private lateinit var btnStop: Button
+              private lateinit var btnSave: Button
+              private lateinit var btnShare: Button
+              private lateinit var spPreset: Spinner
+              private lateinit var spKey: Spinner
+              private lateinit var spScale: Spinner
+              private lateinit var spInstr: Spinner
+              private lateinit var cbDrums: CheckBox
+              private lateinit var sStrength: Slider
+              private lateinit var sRetune: Slider
+              private lateinit var sHarm: Slider
+              private lateinit var sReverb: Slider
+              private lateinit var sBright: Slider
+              private lateinit var sBpm: Slider
+              private lateinit var sBack: Slider
+
+              @Volatile private var isRec = false
+              @Volatile private var busy = false
+              private var pcm: FloatArray? = null
+              private var result: FloatArray? = null
+              private var track: AudioTrack? = null
+              private var savedUri: Uri? = null
+
+              private val maxSec = 90
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private inner class Slider(
+                  title: String, val min: Int, max: Int, start: Int, val fmt: (Int) -> String
+              ) {
+                  val label = TextView(this@MainActivity)
+                  val bar = SeekBar(this@MainActivity)
+                  var value: Int
+                      get() = bar.progress + min
+                      set(v) { bar.progress = (v - min).coerceIn(0, bar.max) }
+
+                  init {
+                      label.textSize = 14f
+                      label.setTextColor(Color.parseColor("#222222"))
+                      label.setPadding(0, dp(10), 0, 0)
+                      bar.max = max - min
+                      bar.progress = start - min
+                      label.text = "$title: ${fmt(value)}"
+                      bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
+                              label.text = "$title: ${fmt(value)}"
+                          }
+                          override fun onStartTrackingTouch(s: SeekBar?) {}
+                          override fun onStopTrackingTouch(s: SeekBar?) {}
+                      })
+                      root.addView(label)
+                      root.addView(bar)
+                  }
+              }
+
+              private fun addText(text: String, size: Float, bold: Boolean = false, color: String = "#222222"): TextView {
+                  val tv = TextView(this)
+                  tv.text = text
+                  tv.textSize = size
+                  tv.setTextColor(Color.parseColor(color))
+                  if (bold) tv.setTypeface(tv.typeface, android.graphics.Typeface.BOLD)
+                  tv.setPadding(0, dp(8), 0, dp(4))
+                  root.addView(tv)
+                  return tv
+              }
+
+              private fun spinner(title: String, items: List<String>): Spinner {
+                  addText(title, 14f, true)
+                  val sp = Spinner(this)
+                  sp.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, items)
+                  root.addView(sp)
+                  return sp
+              }
+
+              private fun button(text: String, onClick: () -> Unit): Button {
+                  val b = Button(this)
+                  b.text = text
+                  b.isAllCaps = false
+                  b.setTextColor(Color.WHITE)
+                  b.setBackgroundColor(Color.parseColor("#6C47FF"))
+                  b.setOnClickListener { onClick() }
+                  val lp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+                  lp.topMargin = dp(8)
+                  b.layoutParams = lp
+                  root.addView(b)
+                  return b
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val sv = ScrollView(this)
+                  root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(dp(16), dp(24), dp(16), dp(40))
+                  sv.addView(root)
+                  sv.setBackgroundColor(Color.WHITE)
+                  setContentView(sv)
+
+                  addText("🎤 AutoTune Studio", 26f, true, "#6C47FF")
+                  addText("১) রেকর্ড করুন  ২) স্টাইল বেছে নিন  ৩) \"সুন্দর করুন\" চাপুন। বেসুরা গানও সুরে শোনাবে। মাইকের কাছে, শান্ত জায়গায় গান করুন (সর্বোচ্চ $maxSec সেকেন্ড)।", 13f)
+
+                  btnRec = button("⏺ রেকর্ড শুরু") { toggleRecord() }
+                  status = addText("প্রস্তুত। রেকর্ড শুরু করুন।", 14f, false, "#444444")
+
+                  spPreset = spinner("স্টাইল (প্রিসেট)", presets.map { it.name })
+                  spKey = spinner("গানের কী (Key)", listOf("অটো (নিজেই বুঝে নেবে)") + Scales.NAMES.toList())
+                  spScale = spinner("স্কেল", listOf("অটো (মেজর/মাইনর)", "মেজর", "মাইনর", "ক্রোমাটিক (সব নোট)"))
+                  spInstr = spinner("ব্যাকিং মিউজিক", listOf("কোনোটি না", "গিটার", "পিয়ানো", "গিটার + পিয়ানো"))
+                  cbDrums = CheckBox(this)
+                  cbDrums.text = "ড্রাম বিট যোগ করুন"
+                  root.addView(cbDrums)
+
+                  sStrength = Slider("সুর ঠিক করার মাত্রা", 0, 100, 85) { "$it%" }
+                  sRetune = Slider("সুর বদলের গতি (০ = রোবটিক অটো-টিউন)", 0, 300, 30) { "$it ms" }
+                  sHarm = Slider("হারমনি / কোরাস", 0, 100, 0) { "$it%" }
+                  sReverb = Slider("রিভার্ব (স্টুডিও ইকো)", 0, 100, 20) { "$it%" }
+                  sBright = Slider("ভয়েস ক্লিয়ারনেস / ব্রাইটনেস", 0, 100, 40) { "$it%" }
+                  sBpm = Slider("মিউজিকের গতি (BPM)", 60, 160, 90) { "$it" }
+                  sBack = Slider("মিউজিক ভলিউম", 0, 100, 50) { "$it%" }
+
+                  spPreset.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                      override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                          val ps = presets[pos]
+                          if (ps.strength < 0) return
+                          sStrength.value = ps.strength
+                          sRetune.value = ps.retune
+                          sReverb.value = ps.reverb
+                          sHarm.value = ps.harm
+                          sBright.value = ps.bright
+                          spInstr.setSelection(ps.instr)
+                          cbDrums.isChecked = ps.drums
+                      }
+                      override fun onNothingSelected(p: AdapterView<*>?) {}
+                  }
+                  spPreset.setSelection(1)
+
+                  btnProcess = button("✨ সুন্দর করুন (Auto Tune + Studio)") { process() }
+                  btnOrig = button("▶ মূল রেকর্ডিং শুনুন") { pcm?.let { play(it) } }
+                  btnNew = button("▶ সুন্দর করা গান শুনুন") { result?.let { play(it) } }
+                  btnStop = button("⏹ থামান") { stopPlay() }
+                  btnSave = button("💾 WAV হিসেবে সেভ করুন") { save() }
+                  btnShare = button("📤 শেয়ার করুন") { share() }
+                  refresh()
+              }
+
+              private fun refresh() {
+                  btnRec.isEnabled = !busy
+                  btnProcess.isEnabled = !busy && !isRec && pcm != null
+                  btnOrig.isEnabled = !busy && !isRec && pcm != null
+                  btnNew.isEnabled = !busy && !isRec && result != null
+                  btnSave.isEnabled = !busy && !isRec && result != null
+                  btnShare.isEnabled = savedUri != null
+                  btnRec.text = if (isRec) "⏹ রেকর্ড বন্ধ করুন" else "⏺ রেকর্ড শুরু"
+              }
+
+              private fun toggleRecord() {
+                  if (isRec) {
+                      isRec = false
+                      return
+                  }
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+                      return
+                  }
+                  startRecord()
+              }
+
+              override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, res: IntArray) {
+                  super.onRequestPermissionsResult(code, perms, res)
+                  if (code == 1 && res.isNotEmpty() && res[0] == PackageManager.PERMISSION_GRANTED) startRecord()
+                  else status.text = "মাইক্রোফোনের অনুমতি দিতে হবে।"
+              }
+
+              private fun startRecord() {
+                  stopPlay()
+                  val minBuf = AudioRecord.getMinBufferSize(SR, android.media.AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                  val ar = AudioRecord(
+                      MediaRecorder.AudioSource.MIC, SR, AudioFormat.CHANNEL_IN_MONO,
+                      AudioFormat.ENCODING_PCM_16BIT, max(minBuf, SR)
+                  )
+                  if (ar.state != AudioRecord.STATE_INITIALIZED) {
+                      status.text = "মাইক্রোফোন চালু করা যায়নি।"
+                      ar.release()
+                      return
+                  }
+                  isRec = true
+                  result = null
+                  savedUri = null
+                  refresh()
+                  thread {
+                      val chunks = ArrayList<ShortArray>()
+                      val buf = ShortArray(4096)
+                      var total = 0
+                      ar.startRecording()
+                      while (isRec && total < SR * maxSec) {
+                          val n = ar.read(buf, 0, buf.size)
+                          if (n > 0) {
+                              chunks.add(buf.copyOf(n))
+                              total += n
+                              val sec = total / SR
+                              runOnUiThread { status.text = "🔴 রেকর্ড হচ্ছে... $sec সেকেন্ড" }
+                          }
+                      }
+                      ar.stop()
+                      ar.release()
+                      isRec = false
+                      val data = FloatArray(total)
+                      var p = 0
+                      for (c in chunks) for (s in c) { data[p++] = s / 32768f }
+                      runOnUiThread {
+                          pcm = data
+                          status.text = "রেকর্ড শেষ (${total / SR} সেকেন্ড)। এবার \"সুন্দর করুন\" চাপুন।"
+                          refresh()
+                      }
+                  }
+              }
+
+              private fun process() {
+                  val src = pcm ?: return
+                  val cfg = Cfg(
+                      key = spKey.selectedItemPosition,
+                      scale = spScale.selectedItemPosition,
+                      strength = sStrength.value / 100f,
+                      retuneMs = sRetune.value.toFloat(),
+                      reverb = sReverb.value / 100f,
+                      harmony = sHarm.value / 100f,
+                      instr = spInstr.selectedItemPosition,
+                      drums = cbDrums.isChecked,
+                      bpm = sBpm.value,
+                      backLevel = sBack.value / 100f,
+                      bright = sBright.value / 100f
+                  )
+                  stopPlay()
+                  busy = true
+                  savedUri = null
+                  refresh()
+                  thread {
+                      try {
+                          val out = Engine.enhance(src, cfg) { s -> runOnUiThread { status.text = s } }
+                          result = out
+                          runOnUiThread {
+                              busy = false
+                              status.text = "✅ তৈরি হয়েছে! বাজছে... চাইলে সেভ করুন।"
+                              refresh()
+                              play(out)
+                          }
+                      } catch (e: Throwable) {
+                          runOnUiThread {
+                              busy = false
+                              status.text = "❌ ${e.message ?: "সমস্যা হয়েছে, ছোট রেকর্ডিং দিয়ে আবার চেষ্টা করুন"}"
+                              refresh()
+                          }
+                      }
+                  }
+              }
+
+              private fun play(data: FloatArray) {
+                  stopPlay()
+                  val sh = ShortArray(data.size) { (data[it].coerceIn(-1f, 1f) * 32767f).toInt().toShort() }
+                  val t = AudioTrack.Builder()
+                      .setAudioAttributes(
+                          AudioAttributes.Builder()
+                              .setUsage(AudioAttributes.USAGE_MEDIA)
+                              .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
+                      )
+                      .setAudioFormat(
+                          AudioFormat.Builder()
+                              .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                              .setSampleRate(SR)
+                              .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build()
+                      )
+                      .setBufferSizeInBytes(sh.size * 2)
+                      .setTransferMode(AudioTrack.MODE_STATIC)
+                      .build()
+                  t.write(sh, 0, sh.size)
+                  t.play()
+                  track = t
+              }
+
+              private fun stopPlay() {
+                  try {
+                      track?.stop()
+                      track?.release()
+                  } catch (_: Throwable) {
+                  }
+                  track = null
+              }
+
+              private fun wavBytes(d: FloatArray): ByteArray {
+                  val dataLen = d.size * 2
+                  val bb = ByteBuffer.allocate(44 + dataLen).order(ByteOrder.LITTLE_ENDIAN)
+                  bb.put("RIFF".toByteArray()); bb.putInt(36 + dataLen)
+                  bb.put("WAVE".toByteArray()); bb.put("fmt ".toByteArray())
+                  bb.putInt(16); bb.putShort(1); bb.putShort(1)
+                  bb.putInt(SR); bb.putInt(SR * 2); bb.putShort(2); bb.putShort(16)
+                  bb.put("data".toByteArray()); bb.putInt(dataLen)
+                  for (v in d) bb.putShort((v.coerceIn(-1f, 1f) * 32767f).toInt().toShort())
+                  return bb.array()
+              }
+
+              private fun save() {
+                  val data = result ?: return
+                  status.text = "সেভ হচ্ছে..."
+                  thread {
+                      try {
+                          val cv = ContentValues().apply {
+                              put(MediaStore.Audio.Media.DISPLAY_NAME, "AutoTune_${System.currentTimeMillis()}.wav")
+                              put(MediaStore.Audio.Media.MIME_TYPE, "audio/wav")
+                              put(MediaStore.Audio.Media.RELATIVE_PATH, "Music/AutoTuneStudio")
+                              put(MediaStore.Audio.Media.IS_PENDING, 1)
+                          }
+                          val uri = contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, cv)
+                              ?: throw IllegalStateException("ফাইল তৈরি করা যায়নি")
+                          contentResolver.openOutputStream(uri)!!.use { it.write(wavBytes(data)) }
+                          cv.clear()
+                          cv.put(MediaStore.Audio.Media.IS_PENDING, 0)
+                          contentResolver.update(uri, cv, null, null)
+                          savedUri = uri
+                          runOnUiThread {
+                              status.text = "💾 সেভ হয়েছে: Music/AutoTuneStudio ফোল্ডারে"
+                              refresh()
+                          }
+                      } catch (e: Throwable) {
+                          runOnUiThread { status.text = "❌ সেভ ব্যর্থ: ${e.message}" }
+                      }
+                  }
+              }
+
+              private fun share() {
+                  val u = savedUri ?: return
+                  val i = Intent(Intent.ACTION_SEND)
+                  i.type = "audio/wav"
+                  i.putExtra(Intent.EXTRA_STREAM, u)
+                  i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                  startActivity(Intent.createChooser(i, "গান শেয়ার করুন"))
+              }
+
+              override fun onDestroy() {
+                  isRec = false
+                  stopPlay()
+                  super.onDestroy()
+              }
+          }
+          __END_OF_FILE__
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
