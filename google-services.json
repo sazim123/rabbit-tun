@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "210428587906",
+    "project_id": "love-link-3d94c",
+    "storage_bucket": "love-link-3d94c.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:210428587906:android:91abea4f7c9dc5f8abe99b",
+        "android_client_info": {
+          "package_name": "com.nur.lovelink"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyC9uOlrb1dQSbl5Y-hglqOZaexsjL_CriY"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
